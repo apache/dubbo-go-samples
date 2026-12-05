@@ -105,6 +105,7 @@ cleanup() {
     rm -f "$HISTOGRAM_READY_FILE"
   fi
   run_make_target stop >/dev/null 2>&1 || true
+  wait_for_sample_ports_closed
 }
 trap cleanup EXIT
 
@@ -364,6 +365,40 @@ for port in sys.argv[1].split():
         continue
 
 sys.exit(1)
+PY
+}
+
+# wait_for_sample_ports_closed waits until the servers this sample started have
+# released their ports. The servers are killed with SIGKILL, which returns
+# before the process is gone, so without waiting the next sample can find a
+# port still in use.
+wait_for_sample_ports_closed() {
+  local timeout_seconds="${SAMPLE_PORTS_CLOSE_TIMEOUT_SECONDS:-30}"
+  # shellcheck disable=SC2086 # GO_SERVER_READY_PORTS is a space-separated list
+  python3 - "$timeout_seconds" $GO_SERVER_READY_PORTS "$JAVA_SERVER_PORT" <<'PY' || true
+import socket
+import sys
+import time
+
+
+def listening(port):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+deadline = time.monotonic() + float(sys.argv[1])
+ports = sorted({int(port) for port in sys.argv[2:]})
+while True:
+    open_ports = [port for port in ports if listening(port)]
+    if not open_ports:
+        sys.exit(0)
+    if time.monotonic() >= deadline:
+        print("ports still in use after cleanup: " + " ".join(map(str, open_ports)))
+        sys.exit(1)
+    time.sleep(0.1)
 PY
 }
 
