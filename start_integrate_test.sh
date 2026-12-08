@@ -87,6 +87,7 @@ array+=("error")
 
 # observability samples
 array+=("observability/probe")
+array+=("observability/hpa")
 
 # observability integration validation
 array+=("observability/integration")

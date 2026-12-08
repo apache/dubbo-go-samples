@@ -1,0 +1,117 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dubbo-hpa-provider
+  namespace: dubbo-hpa
+  labels:
+    app: dubbo-hpa-provider
+spec:
+  # The HorizontalPodAutoscaler owns the replica count once it is applied.
+  replicas: 1
+  selector:
+    matchLabels:
+      app: dubbo-hpa-provider
+  template:
+    metadata:
+      labels:
+        app: dubbo-hpa-provider
+      annotations:
+        # Read by the Prometheus scrape job in 20-prometheus.yaml.
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9099"
+        prometheus.io/path: /prometheus
+    spec:
+      terminationGracePeriodSeconds: 15
+      containers:
+        - name: provider
+          image: dubbo-go-hpa:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: HPA_HANDLER_DELAY
+              value: 200ms
+            # Optional: cap the calls in flight per pod. When you set it, set
+            # the HPA target to about 60-70% of this value (see README).
+            # - name: HPA_EXECUTE_LIMIT
+            #   value: "8"
+          ports:
+            - name: triple
+              containerPort: 20000
+            - name: metrics
+              containerPort: 9099
+            - name: probe
+              containerPort: 22222
+          startupProbe:
+            httpGet:
+              path: /startup
+              port: probe
+            periodSeconds: 1
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /live
+              port: probe
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: probe
+            periodSeconds: 2
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+---
+# A regular ClusterIP Service. Triple runs over HTTP/2 and a consumer keeps
+# its connection open, so through this Service the calls stay on the pod the
+# connection was opened to; only new connections can reach new pods. The
+# README shows how to reproduce this with the load Job.
+apiVersion: v1
+kind: Service
+metadata:
+  name: dubbo-hpa-provider
+  namespace: dubbo-hpa
+  labels:
+    app: dubbo-hpa-provider
+spec:
+  selector:
+    app: dubbo-hpa-provider
+  ports:
+    - name: triple
+      port: 20000
+      targetPort: triple
+---
+# A headless Service: its DNS name resolves to the IP of every ready pod. The
+# load generator resolves it periodically and calls each pod directly, so new
+# pods start taking calls as soon as they are ready.
+apiVersion: v1
+kind: Service
+metadata:
+  name: dubbo-hpa-provider-headless
+  namespace: dubbo-hpa
+  labels:
+    app: dubbo-hpa-provider
+spec:
+  clusterIP: None
+  selector:
+    app: dubbo-hpa-provider
+  ports:
+    - name: triple
+      port: 20000
+      targetPort: triple
