@@ -1,0 +1,240 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Prometheus Adapter v0.12.0, adapted from the upstream manifests in
+# https://github.com/kubernetes-sigs/prometheus-adapter/tree/v0.12.0/deploy/manifests
+#
+# Changes from upstream:
+# - runs in the dubbo-hpa namespace with one replica, cluster-scoped names
+#   are prefixed with dubbo-hpa-;
+# - serves only custom.metrics.k8s.io. The upstream v1beta1.metrics.k8s.io
+#   APIService (resource metrics) is left out, so it does not replace
+#   metrics-server in clusters that have one;
+# - the config holds one custom rule, dubbo_inflight_requests.
+#
+# An aggregated API server needs a few cluster-scoped objects (ClusterRoles,
+# bindings and the APIService). They are the only objects of this sample
+# outside the dubbo-hpa namespace.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus-adapter
+  namespace: dubbo-hpa
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: adapter-config
+  namespace: dubbo-hpa
+data:
+  config.yaml: |
+    rules:
+      # dubbo_inflight_requests: calls in flight per provider pod.
+      #
+      # dubbo_provider_requests_processing_total is a gauge with one series
+      # per interface and method; summing it by pod gives the calls the pod
+      # is handling right now. The grpc.health.v1.Health service is left
+      # out: every connected dubbo-go consumer keeps one Health/Watch
+      # stream open, which would count connections instead of load.
+      #
+      # A pod exports these series only after it has served its first
+      # call. The HPA treats a pod without a value as using 100% of the
+      # target when it considers a scale-down, so a fresh idle pod would
+      # hold the replica count up. The rule is therefore discovered from
+      # `up` and returns 0 for a scraped pod (up == 1) with no processing
+      # series yet. A pod whose scrape failed gets no value, so the HPA
+      # applies its conservative missing-metric rule instead of reading the
+      # pod as idle.
+      - seriesQuery: 'up{job="dubbo-provider",namespace!="",pod!=""}'
+        resources:
+          overrides:
+            namespace: {resource: namespace}
+            pod: {resource: pod}
+        name:
+          matches: ^up$
+          as: dubbo_inflight_requests
+        metricsQuery: >-
+          sum by (<<.GroupBy>>) (dubbo_provider_requests_processing_total{interface!="grpc.health.v1.Health",<<.LabelMatchers>>})
+          or
+          sum by (<<.GroupBy>>) ((up{job="dubbo-provider",<<.LabelMatchers>>} == 1) * 0)
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: dubbo-hpa-prometheus-adapter
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "namespaces", "pods", "services"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: dubbo-hpa-prometheus-adapter
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: dubbo-hpa-prometheus-adapter
+subjects:
+  - kind: ServiceAccount
+    name: prometheus-adapter
+    namespace: dubbo-hpa
+---
+# Lets the adapter delegate authentication and authorization of incoming
+# requests to the Kubernetes API server.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: dubbo-hpa-prometheus-adapter:system:auth-delegator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+  - kind: ServiceAccount
+    name: prometheus-adapter
+    namespace: dubbo-hpa
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: dubbo-hpa-prometheus-adapter-auth-reader
+  namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: extension-apiserver-authentication-reader
+subjects:
+  - kind: ServiceAccount
+    name: prometheus-adapter
+    namespace: dubbo-hpa
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus-adapter
+  namespace: dubbo-hpa
+  labels:
+    app.kubernetes.io/component: metrics-adapter
+    app.kubernetes.io/name: prometheus-adapter
+    app.kubernetes.io/version: 0.12.0
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: metrics-adapter
+      app.kubernetes.io/name: prometheus-adapter
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: metrics-adapter
+        app.kubernetes.io/name: prometheus-adapter
+        app.kubernetes.io/version: 0.12.0
+    spec:
+      serviceAccountName: prometheus-adapter
+      containers:
+        - name: prometheus-adapter
+          image: registry.k8s.io/prometheus-adapter/prometheus-adapter:v0.12.0
+          args:
+            - --cert-dir=/var/run/serving-cert
+            - --config=/etc/adapter/config.yaml
+            - --metrics-relist-interval=1m
+            - --prometheus-url=http://prometheus.dubbo-hpa.svc:9090/
+            - --secure-port=6443
+          ports:
+            - name: https
+              containerPort: 6443
+          livenessProbe:
+            failureThreshold: 5
+            httpGet:
+              path: /livez
+              port: https
+              scheme: HTTPS
+            initialDelaySeconds: 30
+            periodSeconds: 5
+          readinessProbe:
+            failureThreshold: 5
+            httpGet:
+              path: /readyz
+              port: https
+              scheme: HTTPS
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: tmpfs
+              mountPath: /tmp
+            - name: volume-serving-cert
+              mountPath: /var/run/serving-cert
+            - name: config
+              mountPath: /etc/adapter
+      volumes:
+        - name: tmpfs
+          emptyDir: {}
+        - name: volume-serving-cert
+          emptyDir: {}
+        - name: config
+          configMap:
+            name: adapter-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus-adapter
+  namespace: dubbo-hpa
+spec:
+  selector:
+    app.kubernetes.io/component: metrics-adapter
+    app.kubernetes.io/name: prometheus-adapter
+  ports:
+    - name: https
+      port: 443
+      targetPort: https
+---
+apiVersion: apiregistration.k8s.io/v1
+kind: APIService
+metadata:
+  name: v1beta1.custom.metrics.k8s.io
+spec:
+  group: custom.metrics.k8s.io
+  version: v1beta1
+  groupPriorityMinimum: 100
+  versionPriority: 100
+  insecureSkipTLSVerify: true
+  service:
+    name: prometheus-adapter
+    namespace: dubbo-hpa
+---
+apiVersion: apiregistration.k8s.io/v1
+kind: APIService
+metadata:
+  name: v1beta2.custom.metrics.k8s.io
+spec:
+  group: custom.metrics.k8s.io
+  version: v1beta2
+  groupPriorityMinimum: 100
+  versionPriority: 200
+  insecureSkipTLSVerify: true
+  service:
+    name: prometheus-adapter
+    namespace: dubbo-hpa
